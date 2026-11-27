@@ -118,7 +118,7 @@ Serves the UI on `http://127.0.0.1:8000/`.
 Endpoints:
 
 - `GET /` — browser UI
-- `GET /token?identity=<name>` — LiveKit JWT, TTL 2 hours; also ensures an agent dispatch exists for room `sra-voice`
+- `GET /token?identity=<name>` — LiveKit JWT, TTL 2 hours; recreates the agent dispatch for room `sra-voice` so a rejoining browser is always bound to a fresh agent session
 - `GET /livekit`, `/livekit/rtc`, `/livekit/rtc/v1...` — proxied to LiveKit `/rtc`
 
 The proxy strips the `/livekit` prefix and forwards `Authorization`.
@@ -137,6 +137,7 @@ At startup the agent:
 1. Loads SraVaani, Gemma, Vaani LID and warms them.
 2. Patches the exported SraVaani graph so its conv masks stay fp16.
 3. Registers with LiveKit and dispatches into `sra-voice`.
+4. Keeps the session alive across a browser disconnect (`close_on_disconnect=False`) so a refresh/rejoin does not leave the mic unbound.
 
 ### 4. Public URL
 

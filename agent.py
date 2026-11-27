@@ -11,7 +11,7 @@ from difflib import SequenceMatcher
 import numpy as np
 import torch
 from livekit import agents
-from livekit.agents import Agent, AgentServer, AgentSession, AutoSubscribe, JobContext, llm, stt, tts
+from livekit.agents import Agent, AgentServer, AgentSession, AutoSubscribe, JobContext, RoomInputOptions, llm, stt, tts
 from livekit.plugins import silero
 
 from gemma_llm import LargeGemma, LANG_CODES, detect_language
@@ -691,6 +691,7 @@ async def entrypoint(ctx: JobContext):
     await session.start(
         Agent(instructions="Reply in at most two short sentences in the active language. No translation."),
         room=ctx.room,
+        room_input_options=RoomInputOptions(close_on_disconnect=False),
     )
 
 

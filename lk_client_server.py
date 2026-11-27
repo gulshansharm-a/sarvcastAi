@@ -72,19 +72,32 @@ async def index(request):
 
 
 async def ensure_agent_dispatch():
-    """Make sure a join always gets a live agent, even after a restart race."""
+    """Bind a fresh agent to the participant that just asked for a token.
+
+    LiveKit keeps a dispatch marked RUNNING after session.close_on_disconnect
+    ends a job, which otherwise leaves a rejoining browser with no agent.
+    Deleting and recreating on each token request guarantees a live bind.
+    """
     lk = api.LiveKitAPI("http://127.0.0.1:7880", API_KEY, API_SECRET)
     try:
-        dispatches = await lk.agent_dispatch.list_dispatch(ROOM)
-        alive = any(
-            any(job.state.status == lk_agent.JS_RUNNING for job in d.state.jobs)
-            for d in dispatches
+        rooms = await lk.room.list_rooms(api.ListRoomsRequest())
+        if any(room.name == ROOM for room in rooms.rooms):
+            try:
+                dispatches = await lk.agent_dispatch.list_dispatch(ROOM)
+            except Exception:
+                dispatches = []
+            for dispatch in dispatches:
+                try:
+                    await lk.agent_dispatch.delete_dispatch(dispatch.id, ROOM)
+                except Exception:
+                    pass
+        await lk.agent_dispatch.create_dispatch(
+            agent_dispatch.CreateAgentDispatchRequest(room=ROOM, agent_name="")
         )
-        if not alive:
-            await lk.agent_dispatch.create_dispatch(
-                agent_dispatch.CreateAgentDispatchRequest(room=ROOM, agent_name="")
-            )
-            print("agent dispatch created for", ROOM, flush=True)
+        print("agent dispatch recreated for", ROOM, flush=True)
+    except Exception as exc:
+        # Never block the browser token on a dispatch RPC hiccup.
+        print("agent dispatch warning:", exc, flush=True)
     finally:
         await lk.aclose()
 
