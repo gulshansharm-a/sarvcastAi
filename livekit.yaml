@@ -1,0 +1,17 @@
+port: 7880
+keys:
+  API3mKLMzKmEjFa: CnxjlCQQugmsLDXnxer1SRJeG3tR3EAlfPcIWKrqenuB
+
+rtc:
+  # Single UDP mux port: the container NAT maps this port 1:1 to the public IP.
+  udp_port: 7882
+  tcp_port: 7881
+  # Discover and advertise the public IP via STUN, while keeping the internal
+  # candidate so the in-container agent can still connect locally.
+  use_external_ip: true
+  advertise_internal_ip: true
+  enable_loopback_candidate: true
+
+logging:
+  level: debug
+  json: false

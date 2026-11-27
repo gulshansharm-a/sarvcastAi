@@ -1,0 +1,25 @@
+# Model weights / huge assets are intentionally NOT published.
+models/
+*.safetensors
+*.bin
+*.pt
+*.ts
+*.onnx
+*.gguf
+
+# LiveKit server binary and release archive.
+livekit-server
+livekit_server.tar.gz
+
+# Local runtime artifacts.
+__pycache__/
+*.py[cod]
+*.log
+*.bak
+maya-venv/
+.venv/
+.DS_Store
+.env
+
+# Optional local test audio can be kept if wanted; remove this line to track it.
+# *.wav

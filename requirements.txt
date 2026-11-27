@@ -1,0 +1,6 @@
+aiohttp
+numpy
+scipy
+sentencepiece
+soundfile
+transformers==5.3.0
