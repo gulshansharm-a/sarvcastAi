@@ -18,12 +18,13 @@ Local UI: http://127.0.0.1:8000/
 
 ## Realtime STT path
 
-- LiveKit Silero VAD owns endpointing (~350 ms silence).
+- LiveKit Silero VAD owns endpointing (~220 ms silence, endpoint 40/100 ms, 30 ms prefix padding).
 - On endpoint the agent sends `input.commit` to the local IndicConformer WebSocket service (`/v1/realtime/native`) and feeds its CTC final directly to Gemma. No slow batch correction pass blocks the live turn.
 - Hindi, Telugu, Tamil, Marathi, Gujarati, Kannada use the IndicConformer 600M multilingual CTC path (`mode=latency`, explicit language code, server VAD disabled).
 - English uses the local sherpa-onnx NeMo CTC INT8 model because IndicConformer has no `en` code.
-- Default speech language is now **Gujarati** (`STT_DEFAULT_LANG=Gujarati`); the UI also sends an explicit `set_lang` message so the ASR session starts in the selected script. Vaani LID is disabled in the live path because LiveKit's Opus/resample/AGC chain distorts its features.
-- Measured endpoint-to-final: Gujarati ~231 ms (correct native script: `તમારા પ્રિય અભિનેતા કોણ છે`), Hindi ~206–250 ms, English ~83–213 ms (warm). The remaining latency is mostly the configured LiveKit VAD silence window; literal few-ms handoff is not possible without sacrificing endpoint stability.
+- Default speech language is **Gujarati** (`STT_DEFAULT_LANG=Gujarati`); the UI sends an explicit `set_lang` message on join and whenever the selector changes. That single switch updates all three stages immediately: the ASR session code, Gemma's reply language, and Maya's voice. Vaani LID is disabled in the live path because LiveKit's Opus/resample/AGC chain distorts its features.
+- Gemma is capped at 35 new tokens with a 2-turn history and a one-sentence reply prompt, so TTS starts as soon as the first token arrives.
+- Measured warm live run: Gujarati STT 266 ms → Gemma first token 151 ms / total 2040 ms → Maya first audio 26 ms / total 715 ms, all in native Gujarati. After a UI switch to Hindi, STT/LLM/TTS events all reported `Hindi` (STT ~364–497 ms, Gemma first token ~175 ms, Maya first audio ~23 ms). End-to-end final-to-first-audio is now roughly 2–2.5 s.
 
 ## Models
 

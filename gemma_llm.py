@@ -79,10 +79,10 @@ class LargeGemma:
         code = LANG_CODES.get(lang, "en")
         prompt = (
             f"User said in {lang} ({code}): {transcript}\n"
-            f"Reply in {lang} only. Max two short sentences. No translation."
+            f"Reply in {lang} only. One short sentence. No translation."
         )
         messages = [
-            {"role": "system", "content": f"Live voice agent. Reply only in {lang} ({code}). Supported: Hindi, English, Telugu, Tamil, Marathi, Gujarati, Kannada."},
+            {"role": "system", "content": f"Voice agent. Reply only in {lang} ({code}). No translation."},
         ]
         if history:
             messages.extend(history[-30:])
@@ -112,10 +112,10 @@ class LargeGemma:
         code = LANG_CODES.get(lang, "en")
         prompt = (
             f"User said in {lang} ({code}): {transcript}\n"
-            f"Reply in {lang} only. Max two short sentences. No translation."
+            f"Reply in {lang} only. One short sentence. No translation."
         )
         messages = [
-            {"role": "system", "content": f"Live voice agent. Reply only in {lang} ({code}). Supported: Hindi, English, Telugu, Tamil, Marathi, Gujarati, Kannada."},
+            {"role": "system", "content": f"Voice agent. Reply only in {lang} ({code}). No translation."},
         ]
         if history:
             messages.extend(history[-30:])

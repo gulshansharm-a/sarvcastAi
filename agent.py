@@ -33,9 +33,9 @@ LIVEKIT_URL = "ws://127.0.0.1:7880"
 # and can be enabled as a non-blocking correction with STT_CORE_CORRECT=1.
 STT_CORE_CORRECT = os.getenv("STT_CORE_CORRECT", "0") == "1"
 TAIL_PAD_MS = int(os.getenv("STT_TAIL_PAD_MS", "250"))
-VAD_SILENCE_S = float(os.getenv("STT_VAD_SILENCE_MS", "350")) / 1000.0
-ENDPOINT_MIN_S = float(os.getenv("STT_ENDPOINT_MIN_MS", "80")) / 1000.0
-ENDPOINT_MAX_S = float(os.getenv("STT_ENDPOINT_MAX_MS", "200")) / 1000.0
+VAD_SILENCE_S = float(os.getenv("STT_VAD_SILENCE_MS", "220")) / 1000.0
+ENDPOINT_MIN_S = float(os.getenv("STT_ENDPOINT_MIN_MS", "40")) / 1000.0
+ENDPOINT_MAX_S = float(os.getenv("STT_ENDPOINT_MAX_MS", "100")) / 1000.0
 
 CHANGE_RE = re.compile(
     r"(?i)("
@@ -676,8 +676,8 @@ class GemmaStream(llm.LLMStream):
         started = time.perf_counter()
         model = await asyncio.to_thread(self.engine.get_model)
         # Shorter context = faster first token; still enough for follow-ups.
-        history = self.engine.history[-6:]
-        stream = model.generate_stream(user_text, self.engine.lang, 60, history)
+        history = self.engine.history[-2:]
+        stream = model.generate_stream(user_text, self.engine.lang, 35, history)
         queue = asyncio.Queue()
         loop = asyncio.get_running_loop()
         first_ms = None
@@ -807,6 +807,20 @@ async def entrypoint(ctx: JobContext):
         _ACTIVE_ROOMS.add(ctx.room.name)
     try:
         speech_stt = ServiceSTT()
+        engine = GemmaLLM(speech_stt)
+        voice = MayaTTS(speech_stt)
+        speech_stt.room = engine.room = voice.room = ctx.room
+        connected = False
+
+        def on_language(lang):
+            # One switch drives all three stages: STT session language code,
+            # Gemma reply language, and Maya voice (read at speak time).
+            engine.lang = lang
+            if connected:
+                asyncio.create_task(publish(ctx.room, {"type": "lang", "lang": lang}))
+
+        speech_stt.on_change = on_language
+        speech_stt.set_language(os.getenv("STT_DEFAULT_LANG", "Gujarati"))
 
         def on_data(packet):
             try:
@@ -820,22 +834,14 @@ async def entrypoint(ctx: JobContext):
 
         ctx.room.on("data_received", on_data)
         await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
-        engine = GemmaLLM(speech_stt)
-        voice = MayaTTS(speech_stt)
-        speech_stt.room = engine.room = voice.room = ctx.room
-
-        def on_language(lang):
-            engine.lang = lang
-            asyncio.create_task(publish(ctx.room, {"type": "lang", "lang": lang}))
-
-        speech_stt.on_change = on_language
+        connected = True
         vad = silero.VAD.load(
             min_speech_duration=0.06,
             # Full-duplex feel needs a short endpoint. The streaming decoder can
             # carry context across turns, so a 350 ms pause is enough to flush
             # without cutting normal speech into pieces.
             min_silence_duration=VAD_SILENCE_S,
-            prefix_padding_duration=0.06,
+            prefix_padding_duration=0.03,
             activation_threshold=0.5,
         )
         session = AgentSession(
@@ -850,7 +856,7 @@ async def entrypoint(ctx: JobContext):
             },
         )
         await session.start(
-            Agent(instructions="Reply in at most two short sentences in the active language. No translation."),
+            Agent(instructions="Reply in one short sentence in the active language. No translation."),
             room=ctx.room,
             room_input_options=RoomInputOptions(close_on_disconnect=False),
         )
