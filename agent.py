@@ -122,6 +122,12 @@ def prewarm_models():
         if _SHARED_GEMMA is None:
             print("prewarm: Gemma 12B", flush=True)
             _SHARED_GEMMA = LargeGemma()
+            # The first generate call pays CUDA kernel/allocator setup (~400 ms).
+            # Burn it at boot so the first user turn is as fast as the rest.
+            try:
+                list(_SHARED_GEMMA.generate_stream("warmup", "English", 1, []))
+            except Exception as exc:
+                print("gemma warmup:", exc, flush=True)
         print("prewarm: complete", flush=True)
 
 
@@ -675,9 +681,11 @@ class GemmaStream(llm.LLMStream):
         print("LLM input:", repr(user_text), "lang:", self.engine.lang, flush=True)
         started = time.perf_counter()
         model = await asyncio.to_thread(self.engine.get_model)
-        # Shorter context = faster first token; still enough for follow-ups.
-        history = self.engine.history[-2:]
-        stream = model.generate_stream(user_text, self.engine.lang, 35, history)
+        # Keep the recent conversation intact. Cutting this to two turns is what
+        # made stories and follow-ups lose context. Bounded to 16 messages (8
+        # turns) when appended below, so prefill stays predictable.
+        history = list(self.engine.history[-16:])
+        stream = model.generate_stream(user_text, self.engine.lang, 48, history)
         queue = asyncio.Queue()
         loop = asyncio.get_running_loop()
         first_ms = None
@@ -709,7 +717,7 @@ class GemmaStream(llm.LLMStream):
                 {"role": "user", "content": user_text},
                 {"role": "assistant", "content": answer.strip()},
             ])
-            del self.engine.history[:-24]
+            del self.engine.history[:-16]
         await publish(self.engine.room, {
             "type": "llm", "text": answer.strip(), "ms": int((time.perf_counter() - started) * 1000),
             "first_ms": first_ms or 0,
@@ -822,6 +830,14 @@ async def entrypoint(ctx: JobContext):
         speech_stt.on_change = on_language
         speech_stt.set_language(os.getenv("STT_DEFAULT_LANG", "Gujarati"))
 
+        def on_participant(participant):
+            # A new joiner means a new conversation. The 12B weights stay loaded
+            # in VRAM; only this session's transcript history is discarded so an
+            # old topic cannot leak into the new conversation.
+            if len(ctx.room.remote_participants) <= 1:
+                engine.history.clear()
+                print("new conversation: context reset", flush=True)
+
         def on_data(packet):
             try:
                 message = json.loads(bytes(packet.data).decode("utf-8"))
@@ -833,6 +849,7 @@ async def entrypoint(ctx: JobContext):
                     speech_stt.set_language(lang)
 
         ctx.room.on("data_received", on_data)
+        ctx.room.on("participant_connected", on_participant)
         await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
         connected = True
         vad = silero.VAD.load(
@@ -856,7 +873,7 @@ async def entrypoint(ctx: JobContext):
             },
         )
         await session.start(
-            Agent(instructions="Reply in one short sentence in the active language. No translation."),
+            Agent(instructions="Be a warm, natural voice companion. Remember earlier turns, stay on the current topic, and give real answers instead of generic disclaimers. Reply only in the active language."),
             room=ctx.room,
             room_input_options=RoomInputOptions(close_on_disconnect=False),
         )

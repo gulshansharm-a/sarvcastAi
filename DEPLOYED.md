@@ -23,8 +23,8 @@ Local UI: http://127.0.0.1:8000/
 - Hindi, Telugu, Tamil, Marathi, Gujarati, Kannada use the IndicConformer 600M multilingual CTC path (`mode=latency`, explicit language code, server VAD disabled).
 - English uses the local sherpa-onnx NeMo CTC INT8 model because IndicConformer has no `en` code.
 - Default speech language is **Gujarati** (`STT_DEFAULT_LANG=Gujarati`); the UI sends an explicit `set_lang` message on join and whenever the selector changes. That single switch updates all three stages immediately: the ASR session code, Gemma's reply language, and Maya's voice. Vaani LID is disabled in the live path because LiveKit's Opus/resample/AGC chain distorts its features.
-- Gemma is capped at 35 new tokens with a 2-turn history and a one-sentence reply prompt, so TTS starts as soon as the first token arrives.
-- Measured warm live run: Gujarati STT 266 ms → Gemma first token 151 ms / total 2040 ms → Maya first audio 26 ms / total 715 ms, all in native Gujarati. After a UI switch to Hindi, STT/LLM/TTS events all reported `Hindi` (STT ~364–497 ms, Gemma first token ~175 ms, Maya first audio ~23 ms). End-to-end final-to-first-audio is now roughly 2–2.5 s.
+- Gemma keeps the last 8 turns (16 messages) in the conversation context so follow-ups and stories stay coherent. The model stays resident in VRAM; a new participant join clears only that session's history, so a fresh conversation starts clean. Replies are warm, natural and specific (1–2 sentences), not generic AI disclaimers, capped at 48 new tokens. A 1-token dummy generation during prewarm absorbs the CUDA cold-start so the first real turn is not ~400 ms slower.
+- Measured warm two-turn Hindi run: STT 486/233 ms → Gemma first token 194/233 ms → Maya first audio 40/34 ms. On turn two the assistant correctly recalled the earlier bird story (`आपने मुझसे एक उड़ते हुए पक्षी की कहानी सुनाने के लिए कहा था`) — the previous 2-turn window lost it. After Leave/Join (new conversation) the reset is confirmed and no old topic leaks in. Earlier Gujarati run: STT 266 ms → first token 151 ms → Maya first audio 26 ms. End-to-end final-to-first-audio is roughly 0.2–0.4 s after the STT final.
 
 ## Models
 

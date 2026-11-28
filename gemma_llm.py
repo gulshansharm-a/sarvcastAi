@@ -27,6 +27,11 @@ LANG_CODES = {
 }
 SUPPORTED = tuple(LANG_CODES)
 
+VOICE_STYLE = (
+    "Warm, natural, specific. Real answers, no AI disclaimers. "
+    "Recall earlier turns; stay on topic. No translation."
+)
+
 
 def detect_language(text):
     """Script fallback only; the agent normally passes an explicit language."""
@@ -79,10 +84,10 @@ class LargeGemma:
         code = LANG_CODES.get(lang, "en")
         prompt = (
             f"User said in {lang} ({code}): {transcript}\n"
-            f"Reply in {lang} only. One short sentence. No translation."
+            f"Reply in {lang}, in 1-2 short sentences."
         )
         messages = [
-            {"role": "system", "content": f"Voice agent. Reply only in {lang} ({code}). No translation."},
+            {"role": "system", "content": f"You are a friendly {lang} voice companion. {VOICE_STYLE}"},
         ]
         if history:
             messages.extend(history[-30:])
@@ -112,10 +117,10 @@ class LargeGemma:
         code = LANG_CODES.get(lang, "en")
         prompt = (
             f"User said in {lang} ({code}): {transcript}\n"
-            f"Reply in {lang} only. One short sentence. No translation."
+            f"Reply in {lang}, in 1-2 short sentences."
         )
         messages = [
-            {"role": "system", "content": f"Voice agent. Reply only in {lang} ({code}). No translation."},
+            {"role": "system", "content": f"You are a friendly {lang} voice companion. {VOICE_STYLE}"},
         ]
         if history:
             messages.extend(history[-30:])
