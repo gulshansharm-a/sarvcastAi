@@ -18,11 +18,17 @@ VOICE = "Ahana"  # one fixed voice for every language
 
 def _lang(lang):
     name = str(lang or "").lower()
-    if name.startswith("en") or lang == "en":
-        return "en"
-    if name.startswith("gu") or lang == "gu":
-        return "gu"
-    return "hi"
+    aliases = {
+        "en": "en", "english": "en", "hi": "hi", "hindi": "hi",
+        "gu": "gu", "gujarati": "gu", "te": "te", "telugu": "te",
+        "ta": "ta", "tamil": "ta", "mr": "mr", "marathi": "mr",
+        "kn": "kn", "kannada": "kn",
+    }
+    return aliases.get(name, "hi")
+
+
+def _voice(lang):
+    return VOICE
 
 _SESSION = None
 _SESSION_LOOP = None
@@ -87,7 +93,7 @@ class MayaTTSClient:
         await loop.run_in_executor(None, self.start)
         session = await _session()
         lang = _lang(lang)
-        voice = VOICE
+        voice = _voice(lang)
         payload = {
             "input": text,
             "language": lang,
@@ -114,7 +120,7 @@ class MayaTTSClient:
             return ""
         self.start()
         lang = _lang(lang)
-        voice = VOICE
+        voice = _voice(lang)
         payload = json.dumps({
             "input": text,
             "language": lang,
@@ -140,7 +146,7 @@ class MayaTTSClient:
         await loop.run_in_executor(None, self.start)
         session = await _session()
         lang = _lang(lang)
-        voice = VOICE
+        voice = _voice(lang)
         payload = {
             "input": text,
             "language": lang,

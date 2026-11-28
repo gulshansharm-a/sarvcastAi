@@ -17,7 +17,12 @@ __pycache__/
 *.log
 *.bak
 maya-venv/
+venv/
 .venv/
+logs/
+public_url.txt
+.codegraph/
+.serena/
 .DS_Store
 .env
 

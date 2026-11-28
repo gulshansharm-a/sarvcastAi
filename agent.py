@@ -1,7 +1,13 @@
-"""LiveKit agent: SraVaani STT + Gemma LLM + Maya TTS, with Silero VAD/turn detection."""
+"""LiveKit agent: realtime IndicConformer STT + Gemma LLM + Maya TTS.
+
+The LiveKit VAD endpoint commits the utterance to the local IndicConformer
+realtime service. Its CTC final (or sherpa English CTC) goes straight to Gemma;
+there is no slow batch correction pass in the live path.
+"""
 
 import asyncio
 import json
+import os
 import re
 import threading
 import time
@@ -15,13 +21,21 @@ from livekit.agents import Agent, AgentServer, AgentSession, AutoSubscribe, JobC
 from livekit.plugins import silero
 
 from gemma_llm import LargeGemma, LANG_CODES, detect_language
+from indicconformer_stt import ServiceSTT, warm_english
 from maya_tts import MayaTTSClient
-from sravaani_torch import SraVaaniTorchLive
 import vaani_lid
 
 API_KEY = "API3mKLMzKmEjFa"
 API_SECRET = "CnxjlCQQugmsLDXnxer1SRJeG3tR3EAlfPcIWKrqenuB"
 LIVEKIT_URL = "ws://127.0.0.1:7880"
+
+# Default is the real-time path. Core is kept for offline/benchmark comparison
+# and can be enabled as a non-blocking correction with STT_CORE_CORRECT=1.
+STT_CORE_CORRECT = os.getenv("STT_CORE_CORRECT", "0") == "1"
+TAIL_PAD_MS = int(os.getenv("STT_TAIL_PAD_MS", "250"))
+VAD_SILENCE_S = float(os.getenv("STT_VAD_SILENCE_MS", "350")) / 1000.0
+ENDPOINT_MIN_S = float(os.getenv("STT_ENDPOINT_MIN_MS", "80")) / 1000.0
+ENDPOINT_MAX_S = float(os.getenv("STT_ENDPOINT_MAX_MS", "200")) / 1000.0
 
 CHANGE_RE = re.compile(
     r"(?i)("
@@ -48,8 +62,9 @@ CHANGE_VERB_RE = re.compile(
 # Only commands pay for the full-buffer unmasked decode. Normal turns use the
 # parallel streaming decoder and stay fast.
 COMMAND_HINT_RE = re.compile(
-    r"(?i)(change|switch|language|english|hindi|gujarati|"
-    r"लै|લે|भाष|ભાષ|બદલ|ચેન્જ|गुज|ગુજ|ગજ|\bगु\b|\bता\b)"
+    r"(?i)(change|switch|language|english|hindi|gujarati|telugu|tamil|marathi|kannada|"
+    r"लै|લે|भाष|ભાષ|બદલ|ચેન્જ|गुज|ગુજ|ગજ|\bगु\b|"
+    r"తెలుగు|தமிழ்|मराठी|ಕನ್ನಡ|\bता\b)"
 )
 
 TARGETS = (
@@ -58,35 +73,55 @@ TARGETS = (
     )),
     ("Hindi", re.compile(r"(?i)(hindi|हिंदी|हिन्दी|હિંદી)")),
     ("Gujarati", re.compile(r"(?i)(gujarati|गुजराती|ગુજરાતી)")),
+    ("Telugu", re.compile(r"(?i)(telugu|తెలుగు)")),
+    ("Tamil", re.compile(r"(?i)(tamil|தமிழ்)")),
+    ("Marathi", re.compile(r"(?i)(marathi|मराठी)")),
+    ("Kannada", re.compile(r"(?i)(kannada|ಕನ್ನಡ)")),
 )
 TARGET_WORDS = {
     "English": ("english", "इंग्लिश", "ઇંગ્લિશ", "अंग्रेजी"),
     "Hindi": ("hindi", "हिंदी", "हिन्दी", "હિંદી"),
     "Gujarati": ("gujarati", "ગુજરાતી", "ગજરાતી", "ગુજરાટી", "गुजराती"),
+    "Telugu": ("telugu", "తెలుగు"),
+    "Tamil": ("tamil", "தமிழ்"),
+    "Marathi": ("marathi", "मराठी"),
+    "Kannada": ("kannada", "ಕನ್ನಡ"),
 }
 CONFIRM = {
     "English": "Language changed to English.",
     "Hindi": "भाषा हिंदी हो गई।",
     "Gujarati": "ભાષા ગુજરાતી થઈ ગઈ.",
+    "Telugu": "భాష తెలుగు మారింది.",
+    "Tamil": "மொழி தமிழ் மாறியது.",
+    "Marathi": "भाषा मराठी झाली.",
+    "Kannada": "ಭಾಷೆ ಕನ್ನಡ ಆಯಿತು.",
 }
 
 _MODEL_LOCK = threading.Lock()
+_ACTIVE_ROOMS = set()
+_ROOM_LOCK = threading.Lock()
 _SHARED_STT = None
+_SHARED_INDIC = None
 _SHARED_GEMMA = None
+
+CODE_TO_NAME = {
+    "en": "English", "hi": "Hindi", "te": "Telugu", "ta": "Tamil",
+    "mr": "Marathi", "gu": "Gujarati", "kn": "Kannada",
+}
 
 
 def prewarm_models():
     """Load every permanent GPU model inside the job process before audio arrives."""
-    global _SHARED_STT, _SHARED_GEMMA
+    global _SHARED_GEMMA
     with _MODEL_LOCK:
-        if _SHARED_STT is None:
-            print("prewarm: SraVaani 0.5 Live", flush=True)
-            _SHARED_STT = SraVaaniTorchLive(device="cuda", lookahead_ms=0)
+        # Vaani LID is intentionally not warmed: its audio features do not survive
+        # LiveKit's Opus/resample/AGC path reliably. The UI/voice command selects
+        # the language explicitly before speech reaches the ASR service.
+        print("prewarm: sherpa English CTC", flush=True)
+        warm_english()
         if _SHARED_GEMMA is None:
             print("prewarm: Gemma 12B", flush=True)
             _SHARED_GEMMA = LargeGemma()
-        print("prewarm: Vaani LID", flush=True)
-        vaani_lid.warm()
         print("prewarm: complete", flush=True)
 
 
@@ -96,35 +131,52 @@ def normalize_lang(value):
         "hi": "Hindi", "hindi": "Hindi", "हिंदी": "Hindi", "हिन्दी": "Hindi",
         "en": "English", "english": "English", "अंग्रेज़ी": "English", "अंग्रेजी": "English",
         "gu": "Gujarati", "gujarati": "Gujarati", "ગુજરાતી": "Gujarati",
+        "te": "Telugu", "telugu": "Telugu", "తెలుగు": "Telugu",
+        "ta": "Tamil", "tamil": "Tamil", "தமிழ்": "Tamil",
+        "mr": "Marathi", "marathi": "Marathi", "मराठी": "Marathi",
+        "kn": "Kannada", "kannada": "Kannada", "ಕನ್ನಡ": "Kannada",
     }
-    return aliases.get(name, "")
+    return aliases.get(name, CODE_TO_NAME.get(name, ""))
 
 
 def _script_language(text):
-    """Strong script evidence from the *first* recognised utterance."""
-    dev = sum(1 for ch in text if 0x0900 <= ord(ch) <= 0x097F)
-    guj = sum(1 for ch in text if 0x0A80 <= ord(ch) <= 0x0AFF)
-    lat = sum(1 for ch in text if ch.isascii() and ch.isalpha())
-    if guj >= 2 and guj >= dev:
-        return "Gujarati"
-    if dev >= 2:
-        return "Hindi"
-    if lat >= 2 and not dev and not guj:
+    """Unambiguous script evidence. Devanagari is left to LID (Hindi vs Marathi)."""
+    counts = {
+        "Gujarati": sum(1 for ch in text if 0x0A80 <= ord(ch) <= 0x0AFF),
+        "Tamil": sum(1 for ch in text if 0x0B80 <= ord(ch) <= 0x0BFF),
+        "Telugu": sum(1 for ch in text if 0x0C00 <= ord(ch) <= 0x0C7F),
+        "Kannada": sum(1 for ch in text if 0x0C80 <= ord(ch) <= 0x0CFF),
+    }
+    best = max(counts, key=counts.get)
+    if counts[best] >= 2:
+        return best
+    latin = sum(1 for ch in text if ch.isascii() and ch.isalpha())
+    if latin >= 2 and not any(counts.values()):
         return "English"
     return ""
 
 
+_SCRIPT_RANGES = {
+    "Hindi": (0x0900, 0x097F),
+    "Marathi": (0x0900, 0x097F),
+    "Gujarati": (0x0A80, 0x0AFF),
+    "Tamil": (0x0B80, 0x0BFF),
+    "Telugu": (0x0C00, 0x0C7F),
+    "Kannada": (0x0C80, 0x0CFF),
+}
+
+
 def _foreign_script(text, lang):
-    """True when transcript contains a script the locked language cannot use."""
+    """True when transcript contains an Indic script the locked language cannot use."""
+    if lang == "English":
+        return any(0x0900 <= ord(ch) <= 0x0DFF for ch in text or "")
+    span = _SCRIPT_RANGES.get(lang)
+    if span is None:
+        return False
+    start, end = span
     for ch in text or "":
         code = ord(ch)
-        if not (0x0900 <= code <= 0xAFFF):
-            continue
-        if lang == "Hindi" and not (0x0900 <= code <= 0x097F):
-            return True
-        if lang == "Gujarati" and not (0x0A80 <= code <= 0x0AFF):
-            return True
-        if lang == "English":
+        if 0x0900 <= code <= 0x0DFF and not (start <= code <= end):
             return True
     return False
 
@@ -248,6 +300,7 @@ class LockedStream(stt.RecognizeStream):
         self._lid_ready = False
         self._lid_candidate = ""
         self._lid_confidence = 0.0
+        self._lid_attempts = 0
         self.pending_command = 0
         self._lid_warm_task = asyncio.create_task(self._warm_lid())
 
@@ -268,11 +321,16 @@ class LockedStream(stt.RecognizeStream):
             return
         detected, confidence, raw = await asyncio.to_thread(self.engine.lid.detect, audio)
         detected = normalize_lang(detected)
+        # A low-confidence label (short clip, leading silence, noise) must not
+        # lock the session to the wrong script. The transcript's script is the
+        # fallback; clear English is caught here with high confidence.
+        self.engine.lid_samples = 0
+        if detected and confidence < 0.55:
+            detected = ""
         if detected:
             self._lid_candidate = detected
             self._lid_confidence = confidence
             self.engine.lid_audio = []
-            self.engine.lid_samples = 0
         print(
             f"LID candidate: {detected or 'unsupported'} "
             f"({confidence:.2f}, raw {raw})",
@@ -291,7 +349,9 @@ class LockedStream(stt.RecognizeStream):
 
     def _event(self, kind, text):
         data = stt.SpeechData(
-            language=LANG_CODES.get(self.engine.lang, "hi"),
+            language=LANG_CODES.get(self.engine.lang) or LANG_CODES.get(
+                self._lid_candidate, "hi"
+            ),
             text=text,
             confidence=1.0,
         )
@@ -300,6 +360,27 @@ class LockedStream(stt.RecognizeStream):
             request_id=self.request_id,
             alternatives=[data],
         )
+
+    async def _core_check(self, audio, lang_code, stream_text, flush_at):
+        """Optional background comparison; never feeds the live LLM path."""
+        engine = self.engine
+        try:
+            core_text, detected_code, core_ms, core_conf = await asyncio.to_thread(
+                engine.finalize_indic, audio, lang_code
+            )
+            print(
+                f"Core correction (background): {core_text!r} code={detected_code or '-'} "
+                f"lid_conf={core_conf:.2f} core_ms={core_ms} stream={stream_text!r}",
+                flush=True,
+            )
+            await publish(engine.room, {
+                "type": "stt_correction", "text": core_text, "ms": core_ms,
+                "stream_text": stream_text, "lang": engine.lang,
+                "engine": "indic-transcribe-core-8bit",
+                "since_flush_ms": int((time.perf_counter() - flush_at) * 1000),
+            })
+        except Exception as exc:
+            print("Core correction error:", exc, flush=True)
 
     async def _run(self):
         engine = self.engine
@@ -312,22 +393,44 @@ class LockedStream(stt.RecognizeStream):
             if isinstance(item, stt.RecognizeStream._FlushSentinel):
                 flush_at = time.perf_counter()
                 print(f"STT flush received, frames={len(self.segment_audio)}", flush=True)
-                await self._lock_from_audio()
-                final_started = time.perf_counter()
-                final = await asyncio.to_thread(engine.finalize)
-                self.work_ms += int((time.perf_counter() - final_started) * 1000)
-                text = (final or self.full_text).strip()
-                self._lock_from_text(text)
-                if not engine.lang and self._lid_candidate:
-                    engine.set_language(self._lid_candidate)
+                # No LID wait here: it would add 50-200 ms to every turn. The
+                # periodic in-speech lock and script evidence handle language.
+                audio = np.concatenate(self.segment_audio or self.recent_audio)
+                explicit_code = LANG_CODES.get(engine.lang) if engine.lang else None
+                if not explicit_code and self._lid_candidate:
+                    explicit_code = LANG_CODES.get(self._lid_candidate)
+                if explicit_code not in ALLOWED_CODES:
+                    explicit_code = None
+                # The CTC stream has already decoded during speech. Flush its
+                # lookahead with a tiny zero tail, then hand this straight to
+                # the LLM. This is the only path that feeds Gemma.
+                tail_started = time.perf_counter()
+                tail_text = await asyncio.to_thread(engine.flush_tail)
+                tail_ms = int((time.perf_counter() - tail_started) * 1000)
+                draft_text = (tail_text or await asyncio.to_thread(engine.current_text)).strip()
+                raw_text = (await asyncio.to_thread(engine.finalize_raw) or "").strip()
+                await asyncio.to_thread(engine.finalize)  # reset masked stream
+                text = (draft_text or raw_text or self.full_text).strip()
+                print(
+                    f"Stream final: {text!r} tail_ms={tail_ms} "
+                    f"draft={draft_text!r} raw={raw_text!r}",
+                    flush=True,
+                )
+                if not engine.lang:
+                    detected_name = _script_language(text) or (
+                        self._lid_candidate
+                        if self._lid_confidence >= 0.55 else ""
+                    )
+                    if detected_name:
+                        engine.set_language(detected_name)
+                if STT_CORE_CORRECT and engine.indic is not None:
+                    asyncio.create_task(
+                        self._core_check(audio.copy(), explicit_code, text, flush_at)
+                    )
                 change = parse_change(text)
                 if change and not change[0]:
                     change = None
-                # Raw stream runs in parallel with the masked one; this finalize
-                # is essentially free and catches commands the mask suppresses.
-                raw_text = await asyncio.to_thread(engine.finalize_raw)
                 raw_change = parse_change(raw_text)
-                print("raw final:", repr(raw_text), flush=True)
                 if raw_change and raw_change[0]:
                     text = raw_text
                     change = raw_change
@@ -339,12 +442,9 @@ class LockedStream(stt.RecognizeStream):
                 )
                 partial_command = False
                 if not change and command_like:
-                    # LID is ~100 ms; a full re-decode of the buffer was seconds.
-                    audio = np.concatenate(
-                        self.segment_audio[-200:] or self.recent_audio[-200:]
-                    )
+                    command_audio = audio[-160000:]
                     detected, confidence, raw = await asyncio.to_thread(
-                        engine.lid.detect, audio
+                        engine.lid.detect, command_audio
                     )
                     detected = normalize_lang(detected)
                     print(
@@ -352,11 +452,10 @@ class LockedStream(stt.RecognizeStream):
                         f"({confidence:.2f}, raw {raw})",
                         flush=True,
                     )
-                    if detected and confidence >= 0.55:
+                    if detected:
                         change = (detected, "")
                         text = text or raw_text
                     else:
-                        # Mangled scripts still carry a decisive character.
                         fallback = _target_from_command_text(
                             text if is_command_like(text) else raw_text
                         )
@@ -378,16 +477,16 @@ class LockedStream(stt.RecognizeStream):
                     self._event_ch.send_nowait(
                         self._event(stt.SpeechEventType.FINAL_TRANSCRIPT, text)
                     )
-                    # Report wall-clock time from end of speech to final text.
-                    # Cumulative GPU work during speech is kept separately.
                     stt_ms = int((time.perf_counter() - flush_at) * 1000)
                     print(
                         "STT final:", repr(text), "ms", stt_ms,
-                        "work_ms", self.work_ms, flush=True,
+                        "tail_ms", tail_ms, "work_ms", self.work_ms, flush=True,
                     )
                     await publish(engine.room, {
                         "type": "stt", "text": text, "ms": stt_ms,
-                        "work_ms": self.work_ms, "lang": engine.lang,
+                        "tail_ms": tail_ms, "work_ms": self.work_ms,
+                        "lang": engine.lang,
+                        "engine": "sravaani-0.5-live-streaming",
                     })
                 elif partial_command:
                     print("suppressed partial language command:", repr(text), flush=True)
@@ -413,7 +512,14 @@ class LockedStream(stt.RecognizeStream):
             if not engine.lang:
                 engine.lid_audio.append(pcm)
                 engine.lid_samples += pcm.size
-                if engine.lid_samples >= 160000:
+                # LID runs during speech (2 s, then 5 s, then 10 s). Never at
+                # the VAD endpoint: that would add latency to every turn.
+                lid_thresholds = (32000, 80000, 160000)
+                if (
+                    self._lid_attempts < len(lid_thresholds)
+                    and engine.lid_samples >= lid_thresholds[self._lid_attempts]
+                ):
+                    self._lid_attempts += 1
                     await self._lock_from_audio()
             feed_started = time.perf_counter()
             text, _ = await asyncio.to_thread(engine.feed, pcm)
@@ -429,7 +535,7 @@ class LockedStream(stt.RecognizeStream):
 
 
 class LockedSTT(stt.STT):
-    """SraVaani 0.5 live, language-locked from first <=10 s and on explicit change."""
+    """SraVaani CTC streaming transcript; Core is optional background only."""
 
     def __init__(self):
         super().__init__(capabilities=stt.STTCapabilities(
@@ -437,6 +543,7 @@ class LockedSTT(stt.STT):
         ))
         self.lang = ""
         self.rec = None
+        self.indic = None
         self.lid = vaani_lid
         self.lid_audio = []
         self.lid_samples = 0
@@ -468,15 +575,46 @@ class LockedSTT(stt.STT):
         with self._rec_lock:
             return self.rec.finalize_raw()
 
+    def current_text(self):
+        with self._rec_lock:
+            return self.rec.current_text()
+
+    def flush_tail(self, ms=None):
+        """Flush the CTC lookahead with a short zero tail at the VAD endpoint.
+
+        SraVaani emits cumulative text during speech; without this pad the last
+        word is often still inside the chunk window when the endpoint arrives.
+        0.4 s costs ~100-250 ms and recovers the final word(s).
+        """
+        ms = TAIL_PAD_MS if ms is None else int(ms)
+        pad = np.zeros(int(ms * 16), dtype=np.float32)  # 16 samples/ms at 16 kHz
+        last = ""
+        for start in range(0, pad.size, 320):
+            text, _ = self.feed(pad[start:start + 320])
+            if text:
+                last = text
+        return last
+
     def decode_unmasked(self, pcm):
         with self._rec_lock:
             return self.rec.decode_unmasked(pcm)
+
+    def finalize_indic(self, pcm, lang_code=None):
+        """Decode a completed utterance with Core, immediately after VAD endpoint."""
+        global _SHARED_INDIC
+        if self.indic is None:
+            if _SHARED_INDIC is None:
+                _SHARED_INDIC = IndicTranscribeEngine(device="cuda")
+            self.indic = _SHARED_INDIC
+        return self.indic.transcribe(pcm, lang_code)
 
     def _ensure(self):
         if self.rec is None:
             self.rec = _SHARED_STT
             if self.rec is None:
                 self.rec = SraVaaniTorchLive(device="cuda", lookahead_ms=0)
+        if self.indic is None:
+            self.indic = _SHARED_INDIC
         with self._rec_lock:
             self.rec.set_language(self.lang)
 
@@ -582,7 +720,7 @@ class GemmaLLM(llm.LLM):
     def __init__(self, speech_stt):
         super().__init__()
         self.stt = speech_stt
-        self.lang = "Hindi"
+        self.lang = "Gujarati"
         self.history = []
         self._model = None
         self._load_lock = threading.Lock()
@@ -614,7 +752,7 @@ class MayaChunkedStream(tts.ChunkedStream):
             stream=False,
         )
         engine = self._tts
-        lang = engine.stt.lang or "Hindi"
+        lang = engine.stt.lang or "Gujarati"
         code = LANG_CODES.get(lang, "hi")
 
         async def on_chunk(pcm):
@@ -660,39 +798,65 @@ server = AgentServer(
 
 @server.rtc_session()
 async def entrypoint(ctx: JobContext):
-    await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
-    speech_stt = LockedSTT()
-    engine = GemmaLLM(speech_stt)
-    voice = MayaTTS(speech_stt)
-    speech_stt.room = engine.room = voice.room = ctx.room
+    # A stale LiveKit dispatch can deliver two jobs for the same room. Only one
+    # agent may own the conversation, otherwise two STT locks fight each other.
+    with _ROOM_LOCK:
+        if ctx.room.name in _ACTIVE_ROOMS:
+            print(f"duplicate dispatch ignored: {ctx.room.name}", flush=True)
+            return
+        _ACTIVE_ROOMS.add(ctx.room.name)
+    try:
+        speech_stt = ServiceSTT()
 
-    def on_language(lang):
-        engine.lang = lang
-        asyncio.create_task(publish(ctx.room, {"type": "lang", "lang": lang}))
+        def on_data(packet):
+            try:
+                message = json.loads(bytes(packet.data).decode("utf-8"))
+            except Exception:
+                return
+            if message.get("type") == "set_lang":
+                lang = normalize_lang(message.get("lang"))
+                if lang:
+                    speech_stt.set_language(lang)
 
-    speech_stt.on_change = on_language
-    vad = silero.VAD.load(
-        min_speech_duration=0.08,
-        min_silence_duration=0.18,
-        prefix_padding_duration=0.08,
-        activation_threshold=0.5,
-    )
-    session = AgentSession(
-        stt=speech_stt,
-        llm=engine,
-        tts=voice,
-        vad=vad,
-        turn_handling={
-            "turn_detection": "vad",
-            "endpointing": {"min_delay": 0.08, "max_delay": 0.25},
-            "interruption": {"enabled": True, "mode": "vad"},
-        },
-    )
-    await session.start(
-        Agent(instructions="Reply in at most two short sentences in the active language. No translation."),
-        room=ctx.room,
-        room_input_options=RoomInputOptions(close_on_disconnect=False),
-    )
+        ctx.room.on("data_received", on_data)
+        await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
+        engine = GemmaLLM(speech_stt)
+        voice = MayaTTS(speech_stt)
+        speech_stt.room = engine.room = voice.room = ctx.room
+
+        def on_language(lang):
+            engine.lang = lang
+            asyncio.create_task(publish(ctx.room, {"type": "lang", "lang": lang}))
+
+        speech_stt.on_change = on_language
+        vad = silero.VAD.load(
+            min_speech_duration=0.06,
+            # Full-duplex feel needs a short endpoint. The streaming decoder can
+            # carry context across turns, so a 350 ms pause is enough to flush
+            # without cutting normal speech into pieces.
+            min_silence_duration=VAD_SILENCE_S,
+            prefix_padding_duration=0.06,
+            activation_threshold=0.5,
+        )
+        session = AgentSession(
+            stt=speech_stt,
+            llm=engine,
+            tts=voice,
+            vad=vad,
+            turn_handling={
+                "turn_detection": "vad",
+                "endpointing": {"min_delay": ENDPOINT_MIN_S, "max_delay": ENDPOINT_MAX_S},
+                "interruption": {"enabled": True, "mode": "vad"},
+            },
+        )
+        await session.start(
+            Agent(instructions="Reply in at most two short sentences in the active language. No translation."),
+            room=ctx.room,
+            room_input_options=RoomInputOptions(close_on_disconnect=False),
+        )
+    finally:
+        with _ROOM_LOCK:
+            _ACTIVE_ROOMS.discard(ctx.room.name)
 
 
 if __name__ == "__main__":

@@ -21,18 +21,26 @@ RANGES = [
     ("Hindi", 0x0900, 0x097F),
 ]
 RANGE_MAP = {name: (start, end) for name, start, end in RANGES}
-LANG_CODES = {"Hindi": "hi", "English": "en", "Gujarati": "gu"}
-SUPPORTED = ("Hindi", "English", "Gujarati")
+LANG_CODES = {
+    "English": "en", "Hindi": "hi", "Telugu": "te", "Tamil": "ta",
+    "Marathi": "mr", "Gujarati": "gu", "Kannada": "kn",
+}
+SUPPORTED = tuple(LANG_CODES)
 
 
 def detect_language(text):
-    # Only Hindi, English and Gujarati are allowed in this deployment.
-    gujarati = sum(1 for ch in text if 0x0A80 <= ord(ch) <= 0x0AFF)
+    """Script fallback only; the agent normally passes an explicit language."""
+    counts = {
+        "Gujarati": sum(1 for ch in text if 0x0A80 <= ord(ch) <= 0x0AFF),
+        "Tamil": sum(1 for ch in text if 0x0B80 <= ord(ch) <= 0x0BFF),
+        "Telugu": sum(1 for ch in text if 0x0C00 <= ord(ch) <= 0x0C7F),
+        "Kannada": sum(1 for ch in text if 0x0C80 <= ord(ch) <= 0x0CFF),
+    }
+    best = max(counts, key=counts.get)
+    if counts[best] >= 2:
+        return best
     devanagari = sum(1 for ch in text if 0x0900 <= ord(ch) <= 0x097F)
-    latin = sum(1 for ch in text if "A" <= ch <= "Z" or "a" <= ch <= "z")
-    if gujarati >= 2 and gujarati >= devanagari:
-        return "Gujarati"
-    if devanagari >= 2 or (devanagari and devanagari >= latin):
+    if devanagari >= 2:
         return "Hindi"
     return "English"
 
@@ -74,7 +82,7 @@ class LargeGemma:
             f"Reply in {lang} only. Max two short sentences. No translation."
         )
         messages = [
-            {"role": "system", "content": f"Live voice agent. Reply only in {lang} ({code}). Hindi/English/Gujarati only."},
+            {"role": "system", "content": f"Live voice agent. Reply only in {lang} ({code}). Supported: Hindi, English, Telugu, Tamil, Marathi, Gujarati, Kannada."},
         ]
         if history:
             messages.extend(history[-30:])
@@ -107,7 +115,7 @@ class LargeGemma:
             f"Reply in {lang} only. Max two short sentences. No translation."
         )
         messages = [
-            {"role": "system", "content": f"Live voice agent. Reply only in {lang} ({code}). Hindi/English/Gujarati only."},
+            {"role": "system", "content": f"Live voice agent. Reply only in {lang} ({code}). Supported: Hindi, English, Telugu, Tamil, Marathi, Gujarati, Kannada."},
         ]
         if history:
             messages.extend(history[-30:])

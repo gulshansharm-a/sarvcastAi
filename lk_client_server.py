@@ -6,7 +6,7 @@ from datetime import timedelta
 import aiohttp
 from aiohttp import web
 from livekit import api
-from livekit.protocol import agent as lk_agent, agent_dispatch
+from livekit.protocol import agent as lk_agent, agent_dispatch, room as lk_room
 
 API_KEY = "API3mKLMzKmEjFa"
 API_SECRET = "CnxjlCQQugmsLDXnxer1SRJeG3tR3EAlfPcIWKrqenuB"
@@ -14,14 +14,23 @@ ROOM = "sra-voice"
 
 HTML = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LiveKit · SraVaani Agent</title>
+<title>LiveKit · Indic-Transcribe Core Agent</title>
 <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.15.0/dist/livekit-client.umd.js"></script>
 <style>body{font-family:system-ui;background:#0b1020;color:#e8ecff;margin:0;padding:24px}
 button{padding:10px 16px;font-size:16px;border-radius:8px;border:0;background:#5b7cfa;color:white;cursor:pointer}
 #log{margin-top:16px;white-space:pre-wrap;font-size:15px;line-height:1.6;background:#121936;padding:14px;border-radius:8px;min-height:280px}</style>
-</head><body><h2>SraVaani · Gemma · Maya — LiveKit</h2>
+</head><body><h2>Indic-Transcribe Core · Gemma · Maya — LiveKit</h2>
 <button id="join">Join / Start mic</button> <button id="leave">Leave</button>
-<div id="log">Ready. Join dabao, phir bolo.</div>
+<label>Language: <select id="lang">
+<option value="Hindi">Hindi</option>
+<option value="English">English</option>
+<option value="Telugu">Telugu</option>
+<option value="Tamil">Tamil</option>
+<option value="Marathi">Marathi</option>
+<option value="Gujarati" selected>Gujarati</option>
+<option value="Kannada">Kannada</option>
+</select></label>
+<div id="log">Ready. Language chuno, Join dabao, phir bolo.</div>
 <script>
 const log = document.getElementById('log');
 function add(s){ log.textContent += '\\n' + s; }
@@ -29,6 +38,14 @@ window.addEventListener('error', e => add('JS error: ' + e.message));
 const LK = window.LivekitClient || window.LiveKitClient;
 if(!LK) add('LiveKit SDK load nahi hua — page reload karein.');
 let room = null;
+const langSelect = document.getElementById('lang');
+const enc = new TextEncoder();
+function sendLang(){
+  if(!room) return;
+  const msg = enc.encode(JSON.stringify({type:'set_lang', lang:langSelect.value}));
+  room.localParticipant.publishData(msg, {reliable:true}).catch(e => add('lang send failed: '+e));
+}
+langSelect.onchange = () => { add('Language: ' + langSelect.value); sendLang(); };
 const wsUrl = (location.protocol==='https:'?'wss://':'ws://') + location.host + '/livekit';
 document.getElementById('join').onclick = async () => {
   if(room) return;
@@ -40,11 +57,11 @@ document.getElementById('join').onclick = async () => {
     const token = await r.text();
     room = new LK.Room({adaptiveStream:true, audioCaptureDefaults:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
     room.on(LK.RoomEvent.Connected, () => add('connected · ' + room.name));
-    room.on(LK.RoomEvent.ParticipantConnected, p => add('participant: ' + p.identity));
+    room.on(LK.RoomEvent.ParticipantConnected, p => { add('participant: ' + p.identity); sendLang(); });
     room.on(LK.RoomEvent.DataReceived, (payload,p) => {
       try {
         const d = JSON.parse(new TextDecoder().decode(payload));
-        if(d.type === 'stt') add('STT ' + d.ms + 'ms (work ' + (d.work_ms || 0) + 'ms) · ' + d.lang + ' · ' + d.text);
+        if(d.type === 'stt') add('STT ' + d.ms + 'ms (core ' + (d.core_ms || 0) + 'ms) · ' + (d.engine || '') + ' · ' + d.lang + ' · ' + d.text);
         else if(d.type === 'llm') add('LLM ' + d.ms + 'ms (first ' + d.first_ms + 'ms) · ' + d.text);
         else if(d.type === 'tts') add('Maya ' + d.ms + 'ms (first ' + d.first_ms + 'ms) · ' + d.text);
         else if(d.type === 'lang') add('Language: ' + d.lang);
@@ -55,8 +72,10 @@ document.getElementById('join').onclick = async () => {
       if(track.kind === 'audio'){ const a=document.createElement('audio'); a.autoplay=true; track.attach(a); document.body.appendChild(a); add('audio from '+participant.identity); }
     });
     await room.connect(wsUrl, token);
+    sendLang();
     await room.localParticipant.setMicrophoneEnabled(true);
     add('mic live — ab bolo');
+    add('Supported: Hindi, English, Telugu, Tamil, Marathi, Gujarati, Kannada');
   } catch (e) {
     add('JOIN FAILED: ' + (e && e.message ? e.message : String(e)));
     if(room){ try { await room.disconnect(); } catch(_) {} }
@@ -80,17 +99,24 @@ async def ensure_agent_dispatch():
     """
     lk = api.LiveKitAPI("http://127.0.0.1:7880", API_KEY, API_SECRET)
     try:
-        rooms = await lk.room.list_rooms(api.ListRoomsRequest())
-        if any(room.name == ROOM for room in rooms.rooms):
+        # Old dispatches can survive a room teardown. Clear them even when the
+        # room is absent, otherwise joining fires two agents into one session.
+        try:
+            dispatches = await lk.agent_dispatch.list_dispatch(ROOM)
+        except Exception:
+            dispatches = []
+        for dispatch in dispatches:
             try:
-                dispatches = await lk.agent_dispatch.list_dispatch(ROOM)
+                await lk.agent_dispatch.delete_dispatch(dispatch.id, ROOM)
             except Exception:
-                dispatches = []
-            for dispatch in dispatches:
-                try:
-                    await lk.agent_dispatch.delete_dispatch(dispatch.id, ROOM)
-                except Exception:
-                    pass
+                pass
+        # A dispatch created for an already-existing room is not delivered when
+        # the next participant joins. Remove the empty room so the join creates
+        # it fresh and the new dispatch fires.
+        try:
+            await lk.room.delete_room(lk_room.DeleteRoomRequest(room=ROOM))
+        except Exception:
+            pass
         await lk.agent_dispatch.create_dispatch(
             agent_dispatch.CreateAgentDispatchRequest(room=ROOM, agent_name="")
         )

@@ -27,8 +27,8 @@ HINDI_DIALECTS = {
 }
 
 LANG_MAP = {name: "Hindi" for name in HINDI_DIALECTS}
-LANG_MAP["English"] = "English"
-LANG_MAP["Gujarati"] = "Gujarati"
+for _name in ("English", "Gujarati", "Telugu", "Tamil", "Marathi", "Kannada"):
+    LANG_MAP[_name] = _name
 
 _MODEL = None
 _FE = None

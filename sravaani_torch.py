@@ -272,6 +272,10 @@ class SraVaaniTorchLive:
     def finalize(self):
         return self.stream.finalize()
 
+    def current_text(self):
+        """Cumulative masked transcript currently held by the CTC stream."""
+        return str(self.model._text(self.stream, 0)).strip()
+
     def finalize_raw(self):
         """Cheap unmasked transcript of the current segment."""
         current = self.model.ctc_decoder

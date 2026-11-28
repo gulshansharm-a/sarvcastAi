@@ -7,7 +7,10 @@ from torch.nn import CrossEntropyLoss
 import torch.nn.functional as F
 from pytorch_metric_learning.losses import SupConLoss
 from typing import Optional, Tuple, Any, Dict, List, Union
-from transformers.file_utils import ModelOutput
+try:
+    from transformers.modeling_outputs import ModelOutput
+except ImportError:  # older transformers layouts
+    from transformers.file_utils import ModelOutput
 from dataclasses import dataclass
 
 
