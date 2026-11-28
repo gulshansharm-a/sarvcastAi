@@ -202,6 +202,7 @@ class ServiceStream(stt.RecognizeStream):
     def __init__(self, *, engine: ServiceSTT, conn_options: Any) -> None:
         super().__init__(stt=engine, conn_options=conn_options, sample_rate=SAMPLE_RATE)
         self.engine = engine
+        self.engine.streams.add(self)
         self.request_id = str(uuid.uuid4())
         self.session: _ServiceSession | None = None
         self.pump_task: asyncio.Task[None] | None = None
@@ -215,6 +216,25 @@ class ServiceStream(stt.RecognizeStream):
         self.lid_attempts = 0
         self.session_code = code_for(engine.lang or DEFAULT_LANG)
         self.work_ms = 0
+
+    async def refresh_language(self, code: str) -> None:
+        """Reopen the live ASR socket when the UI changes the language."""
+        if self.session_code == code:
+            return
+        print(f"STT session refresh: {code}", flush=True)
+        self.session_code = code
+        # Drop the half-utterance from the old language; the next phrase starts
+        # cleanly on the new socket.
+        self.last_partial = ""
+        self.frames = []
+        self.pcm_tail.clear()
+        self.float_audio = []
+        self.lid_candidate = ""
+        self.lid_confidence = 0.0
+        self.lid_attempts = 0
+        self.engine.lid_audio = []
+        self.work_ms = 0
+        await self._open(code)
 
     async def _open(self, code: str) -> None:
         await self._close_session()
@@ -312,6 +332,47 @@ class ServiceStream(stt.RecognizeStream):
         service_ms = int(float(event.get("endpoint_to_final_ms") or 0))
         return text, int((time.perf_counter() - started) * 1000), service_ms
 
+    async def _background_correction(self, frames, tail, partial_text, code):
+        """Replay the utterance in a separate session; never block first audio."""
+        # ASR replay and Gemma share the GPU. Wait for the first Maya chunk (or
+        # a short timeout) before spending GPU cycles on the exact final text.
+        try:
+            await asyncio.wait_for(self.engine.correction_gate.wait(), 2.0)
+        except asyncio.TimeoutError:
+            pass
+        text = ""
+        started = time.perf_counter()
+        try:
+            if code == "en":
+                pcm = np.frombuffer(b"".join(frames), dtype="<i2").astype(np.float32) / 32768.0
+                text = await ENGLISH.transcribe(pcm)
+            else:
+                session = _ServiceSession(code)
+                try:
+                    await session.start()
+                    replay = list(frames)
+                    if tail:
+                        replay.append(bytes(tail) + bytes(FRAME_BYTES - len(tail)))
+                    for frame in replay:
+                        await session.send_pcm(frame)
+                    await session.commit()
+                    event = await session.next_event(FINAL_TIMEOUT_S)
+                    text = str(event.get("text") or "").strip()
+                finally:
+                    await session.close()
+            if text and _foreign_script(text, code):
+                print(f"STT correction ignored (wrong script): {text!r}", flush=True)
+                text = ""
+            if text and text != partial_text:
+                print(
+                    f"STT corrected: {partial_text!r} -> {text!r} "
+                    f"ms={int((time.perf_counter()-started)*1000)}",
+                    flush=True,
+                )
+                self.engine.correct_partial(text, partial_text)
+        except Exception as exc:
+            print("STT correction error:", exc, flush=True)
+
     async def _run(self) -> None:
         try:
             await self._open(self.session_code)
@@ -328,11 +389,35 @@ class ServiceStream(stt.RecognizeStream):
                     else:
                         inferred = _script_language(self.last_partial)
                         final_code = LANG_CODES.get(inferred, self.session_code)
-                    try:
-                        text, total_ms, service_ms = await self._finalize(replay_code=final_code)
-                    except Exception as exc:
-                        print("STT final error:", exc, flush=True)
-                        text, total_ms, service_ms = self.last_partial, 0, 0
+                    partial_text = self.last_partial.strip()
+                    if _foreign_script(partial_text, final_code):
+                        partial_text = ""
+                    # A one-word interim is usually just the start of the
+                    # utterance. Use the commit path for it so a quick reply
+                    # cannot interrupt a sentence that is still arriving.
+                    if partial_text and len(partial_text.split()) < 2:
+                        partial_text = ""
+                    frames = list(self.frames)
+                    tail = bytes(self.pcm_tail)
+                    if partial_text:
+                        # Emit the last interim as the final straight away. The
+                        # real commit runs in an independent session in the
+                        # background, so it never delays Gemma or TTS.
+                        text = partial_text
+                        total_ms = int((time.perf_counter() - flush_started) * 1000)
+                        service_ms = 0
+                        self.engine.correction_gate.clear()
+                        asyncio.create_task(
+                            self._background_correction(frames, tail, text, final_code)
+                        )
+                    else:
+                        # No stable interim (or a one-word fragment / wrong
+                        # script): commit once so the reply is still correct.
+                        try:
+                            text, total_ms, service_ms = await self._finalize(replay_code=final_code)
+                        except Exception as exc:
+                            print("STT final error:", exc, flush=True)
+                            text, total_ms, service_ms = "", 0, 0
                     await self._close_session()
                     if text and not self.engine.lang:
                         inferred = _script_language(text) or self.lid_candidate
@@ -345,7 +430,8 @@ class ServiceStream(stt.RecognizeStream):
                         )
                         print(
                             f"STT final: {text!r} ms={total_ms} "
-                            f"code={final_code} engine=indicconformer-realtime",
+                            f"code={final_code} engine=indicconformer-realtime "
+                            f"via={'partial' if service_ms == 0 else 'commit'}",
                             flush=True,
                         )
                         await self.engine.publish({
@@ -383,6 +469,7 @@ class ServiceStream(stt.RecognizeStream):
                     await self._lid()
                 self.work_ms += int((time.perf_counter() - t0) * 1000)
         finally:
+            self.engine.streams.discard(self)
             await self._close_session()
 
 
@@ -396,6 +483,13 @@ class ServiceSTT(stt.STT):
         self.lang = ""
         self.room: Any = None
         self.on_change = None
+        self.on_correction = None
+        self.streams: set["ServiceStream"] = set()
+        # The background ASR replay uses the same GPU as Gemma. Keep it parked
+        # until Maya has pushed the first audio chunk, so it cannot add latency
+        # to the first spoken word.
+        self.correction_gate = asyncio.Event()
+        self.correction_gate.set()
         # Raw microphone audio (before AgentSession audio processing) is used
         # only for language ID. The processed STT frames are still used for ASR.
         self.lid_audio: list[np.ndarray] = []
@@ -410,6 +504,10 @@ class ServiceSTT(stt.STT):
         except Exception as exc:
             print("publish error:", exc, flush=True)
 
+    def signal_first_audio(self) -> None:
+        """Release the deferred ASR correction after the first spoken chunk."""
+        self.correction_gate.set()
+
     def feed_lid(self, pcm: np.ndarray) -> None:
         if pcm.size:
             self.lid_audio.append(pcm)
@@ -422,8 +520,24 @@ class ServiceSTT(stt.STT):
             return
         self.lang = lang
         print(f"STT language: {lang}", flush=True)
+        # An already-open stream keeps the socket language it was created with.
+        # Refresh it immediately so the next partial is decoded in the newly
+        # selected script (the old socket used to leak Gujarati into Hindi).
+        code = code_for(lang)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            for stream in tuple(self.streams):
+                loop.create_task(stream.refresh_language(code))
         if self.on_change is not None:
             self.on_change(lang)
+
+    def correct_partial(self, final_text: str, partial_text: str) -> None:
+        """Background ASR correction; never re-speaks, only fixes stored context."""
+        if self.on_correction is not None:
+            self.on_correction(final_text, partial_text)
 
     def stream(self, *, language=None, conn_options=None, **kwargs) -> stt.RecognizeStream:
         return ServiceStream(engine=self, conn_options=conn_options)

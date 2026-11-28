@@ -62,6 +62,7 @@ document.getElementById('join').onclick = async () => {
       try {
         const d = JSON.parse(new TextDecoder().decode(payload));
         if(d.type === 'stt') add('STT ' + d.ms + 'ms (core ' + (d.core_ms || 0) + 'ms) · ' + (d.engine || '') + ' · ' + d.lang + ' · ' + d.text);
+        else if(d.type === 'stt_corrected') add('STT corrected · ' + d.partial + ' → ' + d.text);
         else if(d.type === 'llm') add('LLM ' + d.ms + 'ms (first ' + d.first_ms + 'ms) · ' + d.text);
         else if(d.type === 'tts') add('Maya ' + d.ms + 'ms (first ' + d.first_ms + 'ms) · ' + d.text);
         else if(d.type === 'lang') add('Language: ' + d.lang);

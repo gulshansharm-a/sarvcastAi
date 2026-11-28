@@ -33,9 +33,9 @@ LIVEKIT_URL = "ws://127.0.0.1:7880"
 # and can be enabled as a non-blocking correction with STT_CORE_CORRECT=1.
 STT_CORE_CORRECT = os.getenv("STT_CORE_CORRECT", "0") == "1"
 TAIL_PAD_MS = int(os.getenv("STT_TAIL_PAD_MS", "250"))
-VAD_SILENCE_S = float(os.getenv("STT_VAD_SILENCE_MS", "220")) / 1000.0
-ENDPOINT_MIN_S = float(os.getenv("STT_ENDPOINT_MIN_MS", "40")) / 1000.0
-ENDPOINT_MAX_S = float(os.getenv("STT_ENDPOINT_MAX_MS", "100")) / 1000.0
+VAD_SILENCE_S = float(os.getenv("STT_VAD_SILENCE_MS", "180")) / 1000.0
+ENDPOINT_MIN_S = float(os.getenv("STT_ENDPOINT_MIN_MS", "20")) / 1000.0
+ENDPOINT_MAX_S = float(os.getenv("STT_ENDPOINT_MAX_MS", "60")) / 1000.0
 
 CHANGE_RE = re.compile(
     r"(?i)("
@@ -95,6 +95,16 @@ CONFIRM = {
     "Tamil": "மொழி தமிழ் மாறியது.",
     "Marathi": "भाषा मराठी झाली.",
     "Kannada": "ಭಾಷೆ ಕನ್ನಡ ಆಯಿತು.",
+}
+# Tiny backchannels get an instant canned reply instead of a 2 s LLM turn.
+QUICK = {
+    "English": "Yes, go ahead.",
+    "Hindi": "हाँ, बोलिए?",
+    "Gujarati": "હા, બોલો?",
+    "Telugu": "అవును, చెప్పండి?",
+    "Tamil": "ஆம், சொல்லுங்கள்?",
+    "Marathi": "हो, बोला?",
+    "Kannada": "ಹೌದು, ಹೇಳಿ?",
 }
 
 _MODEL_LOCK = threading.Lock()
@@ -680,15 +690,47 @@ class GemmaStream(llm.LLMStream):
             user_text = CONFIRM.get(self.engine.lang, "Okay.")
         print("LLM input:", repr(user_text), "lang:", self.engine.lang, flush=True)
         started = time.perf_counter()
+        if not change and len(user_text.strip()) <= 3:
+            quick = QUICK.get(self.engine.lang, "Yes?")
+            self._event_ch.send_nowait(llm.ChatChunk(
+                id=str(uuid.uuid4()),
+                delta=llm.ChoiceDelta(role="assistant", content=quick),
+            ))
+            await publish(self.engine.room, {
+                "type": "llm", "text": quick, "ms": 0, "first_ms": 0, "quick": True,
+            })
+            return
         model = await asyncio.to_thread(self.engine.get_model)
         # Keep the recent conversation intact. Cutting this to two turns is what
         # made stories and follow-ups lose context. Bounded to 16 messages (8
-        # turns) when appended below, so prefill stays predictable.
+        # turns) when appended below, so prefill stays predictable. Output is
+        # deliberately short so the turn finishes before the next utterance.
         history = list(self.engine.history[-16:])
-        stream = model.generate_stream(user_text, self.engine.lang, 48, history)
+        stream = model.generate_stream(user_text, self.engine.lang, 24, history)
         queue = asyncio.Queue()
         loop = asyncio.get_running_loop()
         first_ms = None
+        depth = 0
+
+        def cleaned(piece):
+            nonlocal depth
+            out = []
+            for ch in piece:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth = max(0, depth - 1)
+                elif depth == 0:
+                    out.append(ch)
+            text = "".join(out)
+            # Drop English-only fragments such as a trailing "I" or a translated
+            # gloss that slipped past the prompt. Indic scripts all live in this
+            # Unicode band; English replies are left untouched.
+            if self.engine.lang != "English" and not any(
+                0x0900 <= ord(c) <= 0x0DFF for c in text
+            ):
+                return ""
+            return text
 
         def pump():
             try:
@@ -705,6 +747,9 @@ class GemmaStream(llm.LLMStream):
             piece = await queue.get()
             if piece is None:
                 break
+            piece = cleaned(piece)
+            if not piece:
+                continue
             answer += piece
             if first_ms is None:
                 first_ms = int((time.perf_counter() - started) * 1000)
@@ -765,6 +810,9 @@ class MayaChunkedStream(tts.ChunkedStream):
 
         async def on_chunk(pcm):
             output_emitter.push(pcm)
+            # First audio is out; now the deferred background ASR correction can
+            # use the GPU without slowing down this turn's first word.
+            engine.stt.signal_first_audio()
 
         first_ms, total_ms = await engine.client.speak_stream(self.input_text, code, on_chunk)
         output_emitter.flush()
@@ -828,6 +876,22 @@ async def entrypoint(ctx: JobContext):
                 asyncio.create_task(publish(ctx.room, {"type": "lang", "lang": lang}))
 
         speech_stt.on_change = on_language
+
+        def on_correction(final_text, partial_text):
+            # The reply was already spoken from the partial transcript. Fix only
+            # the stored user turn so the next reply has correct context; never
+            # re-speak, which would double the audio.
+            for i in range(len(engine.history) - 1, -1, -1):
+                if (engine.history[i]["role"] == "user"
+                        and engine.history[i]["content"] == partial_text):
+                    engine.history[i]["content"] = final_text
+                    break
+            asyncio.create_task(publish(ctx.room, {
+                "type": "stt_corrected", "partial": partial_text,
+                "text": final_text, "lang": engine.lang,
+            }))
+
+        speech_stt.on_correction = on_correction
         speech_stt.set_language(os.getenv("STT_DEFAULT_LANG", "Gujarati"))
 
         def on_participant(participant):
@@ -854,9 +918,9 @@ async def entrypoint(ctx: JobContext):
         connected = True
         vad = silero.VAD.load(
             min_speech_duration=0.06,
-            # Full-duplex feel needs a short endpoint. The streaming decoder can
-            # carry context across turns, so a 350 ms pause is enough to flush
-            # without cutting normal speech into pieces.
+            # Full-duplex feel needs a short endpoint. The partial transcript is
+            # emitted as soon as silence is detected, so keep this tight but not
+            # so tight that a normal pause cuts a sentence in half.
             min_silence_duration=VAD_SILENCE_S,
             prefix_padding_duration=0.03,
             activation_threshold=0.5,

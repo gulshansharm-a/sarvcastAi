@@ -28,8 +28,9 @@ LANG_CODES = {
 SUPPORTED = tuple(LANG_CODES)
 
 VOICE_STYLE = (
-    "Warm, natural, specific. Real answers, no AI disclaimers. "
-    "Recall earlier turns; stay on topic. No translation."
+    "One short sentence, max 20 words. Only in the requested language/script. "
+    "No translation, no brackets, no English gloss, no questions back, "
+    "no promises to search or send files. Stay on the current topic."
 )
 
 
@@ -84,7 +85,7 @@ class LargeGemma:
         code = LANG_CODES.get(lang, "en")
         prompt = (
             f"User said in {lang} ({code}): {transcript}\n"
-            f"Reply in {lang}, in 1-2 short sentences."
+            f"Reply in {lang} in one short sentence (max 20 words)."
         )
         messages = [
             {"role": "system", "content": f"You are a friendly {lang} voice companion. {VOICE_STYLE}"},
@@ -117,7 +118,7 @@ class LargeGemma:
         code = LANG_CODES.get(lang, "en")
         prompt = (
             f"User said in {lang} ({code}): {transcript}\n"
-            f"Reply in {lang}, in 1-2 short sentences."
+            f"Reply in {lang} in one short sentence (max 20 words)."
         )
         messages = [
             {"role": "system", "content": f"You are a friendly {lang} voice companion. {VOICE_STYLE}"},
